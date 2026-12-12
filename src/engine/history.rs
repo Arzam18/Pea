@@ -1,10 +1,10 @@
-use shakmaty::{Chess, Move, Position, Role};
+use shakmaty::{Bitboard, Chess, Move, Position, Role};
 use crate::engine::types::{MAX_HISTORY, MAX_PLY_CONTINUATION_HISTORY};
 
 #[derive(Clone)]
 pub struct HistoryTables {
-    pub quiet: QuietHistoryTable,
-    pub noisy: NoisyHistoryTable,
+    pub quiet: Box<QuietHistoryTable>,
+    pub noisy: Box<NoisyHistoryTable>,
     pub continuation: ContinuationHistoryTable,
 }
 
@@ -12,8 +12,8 @@ impl HistoryTables {
 
     pub fn new()->Self {
         Self {
-            quiet: QuietHistoryTable::new(),
-            noisy: NoisyHistoryTable::new(),
+            quiet: Box::new(QuietHistoryTable::new()),
+            noisy: Box::new(NoisyHistoryTable::new()),
             continuation: ContinuationHistoryTable::new(),
         }
     }
@@ -49,39 +49,43 @@ fn update_history_value(history_value: &mut i16, bonus: i32) {
 
 #[derive(Clone)]
 pub struct QuietHistoryTable {
-    pub(crate) table: [[[i16; 64]; 64]; 2],
+    pub(crate) table: [[[[[i16; 64]; 64]; 2]; 2]; 2],
 }
 
 impl QuietHistoryTable {
     pub fn new() -> Self {
         Self {
-            table: [[[0; 64]; 64]; 2],
+            table: [[[[[0; 64]; 64]; 2]; 2]; 2]
         }
     }
 
     pub fn clear(&mut self) {
-        self.table.iter_mut().for_each(|x| x.fill([0;64]));
+        self.table = [[[[[0; 64]; 64]; 2]; 2]; 2];
     }
 
     pub fn _age_entries(&mut self) {
-        self.table
-            .iter_mut()
-            .flatten()
-            .flatten()
-            .for_each(|x| *x /= 2);
+        self.table.iter_mut().flatten().flatten().flatten().flatten().for_each(|x| *x /= 2);
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, side: usize, mv: &Move, threats: Bitboard) -> &mut i16 {
+        let from = mv.from().unwrap();
+        let to   = mv.to();
+        &mut self.table[side][threats.contains(from) as usize][threats.contains(to) as usize][from.to_usize()][to.to_usize()]
     }
 
     #[inline(always)]
     pub fn get(
         &self,
         pos: &Chess,
-        mv: &Move
+        mv: &Move,
+        threats: Bitboard
     ) -> i32 {
         let side = pos.turn() as usize;
-        let from = mv.from().unwrap().to_usize();
-        let to = mv.to().to_usize();
+        let from = mv.from().unwrap();
+        let to = mv.to();
 
-        self.table[side][from][to] as i32
+        self.table[side][threats.contains(from) as usize][threats.contains(to) as usize][from.to_usize()][to.to_usize()] as i32
     }
 
     #[inline(always)]
@@ -91,21 +95,17 @@ impl QuietHistoryTable {
         mv: &Move,
         bonus: i32,
         malus: i32,
-        quiets_searched: &[Move]
+        quiets_searched: &[Move],
+        threats: Bitboard
     ) {
-        let from = mv.from().unwrap().to_usize();
-        let to   = mv.to().to_usize();
         let side = pos.turn() as usize;
 
-        update_history_value(&mut self.table[side][from][to], bonus);
+        update_history_value(self.get_mut(side, mv, threats), bonus);
 
         // Malus for other quiets
         for &m in quiets_searched {
             if m != *mv {
-                let f = m.from().unwrap().to_usize();
-                let t = m.to().to_usize();
-
-                update_history_value(&mut self.table[side][f][t], -malus);
+                update_history_value(self.get_mut(side, &m, threats), -malus);
             }
         }
 
@@ -119,19 +119,19 @@ impl QuietHistoryTable {
 
 #[derive(Clone)]
 pub struct NoisyHistoryTable {
-    table: [[[i16; 6]; 64]; 6],
+    table: [[[[[i16; 64]; 6]; 6]; 2]; 2],
 }
 
 impl NoisyHistoryTable {
 
     pub fn new() -> Self {
         Self {
-            table: [[[0;6];64];6],
+            table: [[[[[0; 64]; 6]; 6]; 2]; 2]
         }
     }
 
     pub fn clear(&mut self) {
-        self.table.iter_mut().for_each(|x| x.fill([0;6]));
+        self.table.iter_mut().flatten().flatten().flatten().for_each(|x| x.fill(0));
     }
 
     pub fn _age_entries(&mut self) {
@@ -139,28 +139,29 @@ impl NoisyHistoryTable {
             .iter_mut()
             .flatten()
             .flatten()
+            .flatten()
+            .flatten()
             .for_each(|x| *x /= 2);
     }
 
     #[inline(always)]
-    pub fn _get(
+    pub fn get(
         &self,
         pos : &Chess,
-        mv: &Move
+        mv: &Move,
+        threats: Bitboard
     ) -> i32 {
         if !mv.is_capture() {
             return 0;
         }
 
-        let board = pos.board();
-
-
+        let side = pos.turn().is_white() as usize;
         let to_sq   = mv.to();
-        let from_sq = mv.from().unwrap();
-        let captured_piece = board.role_at(to_sq).unwrap_or(Role::Pawn) as usize - 1; // If none it is en passant so captured piece is pawn
-        let moved_piece = board.role_at(from_sq).unwrap() as usize - 1;
+        let threatened = threats.contains(to_sq) as usize;
+        let captured_piece = mv.capture().unwrap_or(Role::Pawn) as usize - 1; // If none it is en passant so captured piece is pawn
+        let moved_piece = mv.role() as usize - 1;
 
-        self.table[captured_piece][to_sq.to_usize()][moved_piece] as i32
+        self.table[side][threatened][captured_piece][moved_piece][to_sq.to_usize()] as i32
     }
 
     #[inline(always)]
@@ -170,27 +171,27 @@ impl NoisyHistoryTable {
         mv: &Move,
         bonus: i32,
         malus : i32,
-        noisies_searched: &[Move]
+        noisies_searched: &[Move],
+        threats: Bitboard
     ) {
-        let board = pos.board();
 
+        let side = pos.turn().is_white() as usize;
         let to_sq   = mv.to();
-        let from_sq = mv.from().unwrap();
-        let captured_piece = board.role_at(to_sq).unwrap_or(Role::Pawn) as usize - 1; // If none it is en passant so captured piece is pawn
-        let moved_piece = board.role_at(from_sq).unwrap() as usize - 1;
+        let threatened = threats.contains(to_sq) as usize;
+        let captured_piece = mv.capture().unwrap_or(Role::Pawn) as usize - 1; // If none it is en passant so captured piece is pawn
+        let moved_piece = mv.role() as usize - 1;
 
-        update_history_value(&mut self.table[captured_piece][to_sq.to_usize()][moved_piece], bonus);
+        update_history_value(&mut self.table[side][threatened][captured_piece][moved_piece][to_sq.to_usize()], bonus);
 
         // Malus for other quiets
         for &m in noisies_searched {
             if m != *mv {
-
                 let to_sq   = m.to();
-                let from_sq = m.from().unwrap();
-                let captured_piece = board.role_at(to_sq).unwrap_or(Role::Pawn) as usize - 1;
-                let moved_piece = board.role_at(from_sq).unwrap() as usize - 1;
+                let threatened = threats.contains(to_sq) as usize;
+                let captured_piece = m.capture().unwrap_or(Role::Pawn) as usize - 1; // If none it is en passant so captured piece is pawn
+                let moved_piece = m.role() as usize - 1;
 
-                update_history_value(&mut self.table[captured_piece][to_sq.to_usize()][moved_piece], -malus);
+                update_history_value(&mut self.table[side][threatened][captured_piece][moved_piece][to_sq.to_usize()], -malus);
             }
         }
     }

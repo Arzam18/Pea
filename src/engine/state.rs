@@ -39,6 +39,8 @@ pub struct Engine {
     pub corrhist_tables: CorrHistTables,
     pub options:          Options,
     pub net:               &'static Network,
+    pub material_scaling: bool,
+    pub hmc_scaling: bool,
 }
 
 impl Engine {
@@ -60,6 +62,8 @@ impl Engine {
             params,
             net,
             options:             Options::default(),
+            material_scaling:    true,
+            hmc_scaling:         false
 
 
         }

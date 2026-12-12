@@ -2,14 +2,15 @@ use std::cmp;
 use std::sync::atomic::Ordering;
 
 use std::time::{Duration, Instant};
-use shakmaty::{Bitboard, Chess, EnPassantMode, Move, Position};
+use shakmaty::{attacks, Bitboard, Chess, EnPassantMode, Move, Position};
 use shakmaty::zobrist::{Zobrist64};
-use crate::engine::eval::evaluate;
+use crate::engine::eval::{evaluate};
 use crate::engine::search::context::{make_move_nnue, unmake_move_nnue, SearchContext};
+use crate::engine::search::ordering::{MovePicker};
 use crate::engine::search::pv::PvTable;
 use crate::engine::search::see::see;
-use crate::engine::time_manager::TimeManager;
-use crate::engine::tt::{ encode_move, score_from_tt, tt_store, validate_move, Bound};
+use crate::engine::time_manager::{TimeBudget, TimeManager};
+use crate::engine::tt::{encode_move, score_from_tt, tt_store, validate_move, Bound, TTEntry};
 use crate::engine::types::{DRAW_SCORE, MATE_SCORE, MAX_INF, MAX_PLY, MIN_INF, NO_EVAL};
 use crate::engine::utility::{print_search_info};
 use crate::uci::state::UciState;
@@ -39,19 +40,18 @@ impl SearchStats {
     }
 }
 
-pub fn search(pos: &Chess, ctx: &mut SearchContext, uci : &UciState, max_depth: usize, time_remaining: Option<Duration>, max_nodes : u64) -> (i32, Move, Vec<Option<Move>>,SearchStats) {
+pub fn search(pos: &Chess, ctx: &mut SearchContext, uci : &UciState, max_depth: usize, budget: TimeBudget, max_nodes : u64) -> (i32, Move, Vec<Option<Move>>,SearchStats) {
     let start_time = Instant::now();
-    let base_time = time_remaining.unwrap();
 
-    ctx.time_limit = base_time;
+    ctx.time_limit = budget.optimum;
     ctx.node_limit = max_nodes;
 
     ctx.start_time = start_time;
     (*ctx.stop).store(false, Ordering::Relaxed);
 
-    ctx.tt.increment_age(); // TODO put this after search has finished,no?
+    ctx.tt.increment_age();
 
-    let mut tm = TimeManager::new(base_time, start_time);
+    let mut tm = TimeManager::new(budget, start_time);
     let mut best_score = MIN_INF;
     let mut best_move = None;
     let mut pv = PvTable::new();
@@ -59,6 +59,7 @@ pub fn search(pos: &Chess, ctx: &mut SearchContext, uci : &UciState, max_depth: 
     let mut prev_score: i32 = 0;
     let mut avg_score = 0;
     let mut tt_pv = vec![];
+
 
 
     for depth in 1..=max_depth {
@@ -74,9 +75,15 @@ pub fn search(pos: &Chess, ctx: &mut SearchContext, uci : &UciState, max_depth: 
 
         if (*ctx.stop).load(Ordering::Relaxed) && depth >1 { break; }
 
-        tm.update(score, pv.best_move());
-        
-        ctx.time_limit = tm.current_limit;
+
+        let node_frac = match pv.best_move() {
+            Some(m) => ctx.root_move_nodes[m.from().unwrap() as usize][m.to() as usize] as f64 / ctx.stats.nodes.max(1) as f64,
+            None => 0.5,
+        };
+        tm.update(score, pv.best_move(), node_frac, ctx.params);
+
+        // set hard limit
+        ctx.time_limit = budget.optimum.mul_f32(ctx.params.tm_hard_mult as f32 / 100.0).min(budget.maximum);
 
         best_score = score;
         prev_score = score;
@@ -148,7 +155,7 @@ pub fn negamax(
             return alpha;
         }
 
-        if in_check{
+        if in_check {
             depth += 1;
         }
     }
@@ -180,18 +187,19 @@ pub fn negamax(
             return score;
         }
     }
-
-    let raw_eval = if is_excluded {
+    let raw_eval = if in_check {
+        NO_EVAL
+    } else if is_excluded {
         ctx.stack.evals[ply]
     } else if let Some(e) = tt_entry.as_ref().filter(|e| e.eval != NO_EVAL) {
         e.eval
     } else {
-        let eval = evaluate(pos, ctx.network, &mut ctx.nnue);
+        let eval = evaluate(pos, ctx.network, &mut ctx.nnue, ctx.material_scaling, ctx.hmc_scaling, ctx.params);
         tt_store(hash, ctx, depth, 0, eval, Bound::None, None ,ply);
         eval
     };
 
-    let static_eval = if is_excluded {
+    let static_eval = if is_excluded || in_check {
         raw_eval
     } else {
         corr = ctx.corrhist.correct_evaluation(pos, &ctx.stack.moves, ply);
@@ -200,16 +208,18 @@ pub fn negamax(
 
     ctx.stack.evals[ply] = static_eval;
 
+    let eval = if !in_check && !is_excluded { correct_static_eval_with_tt(ply, tt_entry.as_ref(), static_eval)} else {static_eval};
+
     // Safety
     if ply > 63{
-        return static_eval;
+        return if in_check { 0 } else { static_eval };
     }
 
     ctx.clear_killers_at(ply+1);
 
 
     let do_pruning = minors_or_majors(pos).count() >0 && !is_excluded;
-    let improving = ctx.is_improving(ply);
+    let improving = ctx.is_improving(ply, in_check);
 
     let mut can_futility_prune = false;
 
@@ -218,8 +228,8 @@ pub fn negamax(
     // REVERSE FUTILITY PRUNING                                                                                             //
     // =====================================================================================================================//
     let futility = (ctx.params.rfp_scaling as usize* depth) as i32 + ctx.params.rfp_improving_scaling * !improving as i32;
-    if do_pruning && !is_pv && !in_check && depth <= ctx.params.rfp_max_depth as usize && !is_root && static_eval - futility   >=beta {
-        return (static_eval + beta)/2;
+    if do_pruning && !is_pv && !in_check && depth <= ctx.params.rfp_max_depth as usize && !is_root && eval - futility >= beta {
+        return (eval + beta)/2;
     }
 
     // =====================================================================================================================//
@@ -236,14 +246,14 @@ pub fn negamax(
     // NULL MOVE PRUNING                                                                                                    //
     // =====================================================================================================================//
     let nmp_margin : i32 = -ctx.params.nmp_margin + ctx.params.nmp_scaling * depth as i32 + ctx.params.nmp_improving_scaling * improving as i32 ;
-    // TODO remove !is_pv
+
     if  do_pruning && !in_check && !is_pv &&
         static_eval + nmp_margin >= beta &&
         do_null && !is_root && cut_node &&
+        ply >= ctx.nmp_min_ply &&
         depth >=ctx.params.nmp_min_depth as usize {
 
         // TODO add term (static_eval-beta)/divisor to reduction formula
-        // TODO add cutnode condition
 
         let mut reduction = (ctx.params.nmp_base_reduction as usize + depth/ctx.params.nmp_reduction_scaling as usize).min(depth);
 
@@ -256,35 +266,33 @@ pub fn negamax(
         let hash_child = child_pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
         ctx.increase_history(hash_child);
 
+        let last_nullmove = ctx.last_nullmove_index;
+        ctx.last_nullmove_index = ctx.repetition_stack.len() - 1;
+
         let score = -negamax(&child_pos, ctx, depth - reduction, ply + 1, -beta, -beta + 1, false, false, &mut PvTable::new());
 
-        //TODO add verification
-
+        ctx.last_nullmove_index = last_nullmove;
         ctx.decrease_history();
 
         if (*ctx.stop).load(Ordering::Relaxed){ return DRAW_SCORE;}
 
-        if score >= beta  {
+        if score >= beta && !is_mate_score(score) {
 
-            if !is_mate_score(score){
+            // low depth or in verification, dont verify again
+            if ctx.nmp_min_ply > 0 || depth < ctx.params.nmp_verif_depth as usize {
                 return beta;
             }
 
-            /*
+            // Source stockfish for idea
+            ctx.nmp_min_ply = ply + 3 * (depth - reduction) / 4;
+            let v_score = negamax(pos, ctx, depth - reduction, ply, beta - 1, beta, false, false, &mut PvTable::new());
+            ctx.nmp_min_ply = 0;
 
-            if depth < ctx.params.nmp_verif_depth as usize && beta < MATE_SCORE - 128{
-                if score > MATE_SCORE - 128{
-                    return beta
-                }
-                return score;
-            }
-            let v_score = negamax(&child_pos, ctx, depth - reduction, ply + 1, beta-1, beta, false, &mut PvTable::new());
+            if (*ctx.stop).load(Ordering::Relaxed){ return DRAW_SCORE;}
 
             if v_score >= beta {
-                return v_score;
+                return beta;
             }
-
-             */
 
         }
     }
@@ -311,7 +319,7 @@ pub fn negamax(
         can_futility_prune = static_eval+margin <= alpha;
     }
 
-    let mut moves = pos.legal_moves();
+    let moves = pos.legal_moves();
 
 
     // best move is encoded in the tt as 16 bits but does not contain all info,
@@ -358,7 +366,7 @@ pub fn negamax(
             .clamp(0,depth-1);
 
         let mut captures = pos.capture_moves();
-        ctx.ordering.order_captures(pos, &mut captures);
+        ctx.ordering.order_captures(pos, &mut captures, tt_move.as_ref());
 
         for mv in captures {
 
@@ -437,35 +445,49 @@ pub fn negamax(
     let mut tacticals_searched: Vec<Move> = Vec::new();
     let mut node_type = Bound::Upper;
 
-    ctx.ordering.order_moves(pos, ctx,  tt_move.as_ref(), &ctx.killers[ply], ply, &mut moves);
+    ctx.stack.threats[ply] = threats(pos);
 
+    let mut picker = MovePicker::new(&moves);
 
-    for mv in moves {
+    while let Some(mv) = picker.pick_nick(&ctx.ordering, pos, ctx, tt_move.as_ref(), &ctx.killers[ply], ply) {
         // Skip excluded move (used during singular extension search)
         if ctx.excluded_move[ply] == Some(mv) {
             continue;
         }
-
-        let see= see(pos,mv);
 
         local_pv.clear();
 
         let is_capture = mv.is_capture();
         let is_quiet = !is_capture && !mv.is_promotion() ;
 
-
-
-
-        // TODO TEST IF PROMOTIONS ARE BEST ADDED TO QUIETS OR TACTICALS
-        // Punish bad quiets and tacticals
-        if is_quiet {
-            // penalize quiets that fail low
-            quiets_searched.push(mv);
+        // =====================================================================================================================//
+        // FUTILITY PRUNING PART 2                                                                                              //
+        // =====================================================================================================================//
+        if can_futility_prune && moves_searched >ctx.params.fp_min_moves_searched && is_quiet{
+            continue;
         }
-        // malus for captures that did not fail high
-        if !is_quiet {
-            tacticals_searched.push(mv);
+
+        // =====================================================================================================================//
+        // QUIET HISTORY PRUNING                                                                                                      //
+        // =====================================================================================================================//
+        // TODO FINETUNE PARAMETERS TO MAKE IT WORK ADD CAPTURE HISTORY PRUNING WITH LARGER MARGIN
+        if !in_check
+            && !is_pv
+            && depth <= ctx.params.hist_prune_depth as usize
+            && moves_searched > 0  // never prune first move?
+        {
+            if is_quiet{
+                let hist =
+                    ctx.history.quiet.get(pos, &mv, ctx.stack.threats[ply])
+                        + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves);
+                if hist < -(ctx.params.hist_prune_margin * depth as i32) {
+                    continue;
+                }
+            }
         }
+
+
+        let see = see(pos, mv);
 
         // =====================================================================================================================//
         // LATE MOVE PRUNING                                                                                                    //
@@ -481,32 +503,6 @@ pub fn negamax(
                 continue;
             }
         }
-        // =====================================================================================================================//
-        // QUIET HISTORY PRUNING                                                                                                      //
-        // =====================================================================================================================//
-        // TODO FINETUNE PARAMETERS TO MAKE IT WORK ADD CAPTURE HISTORY PRUNING WITH LARGER MARGIN
-        if !in_check
-            && !is_pv
-            && depth <= ctx.params.hist_prune_depth as usize
-            && moves_searched > 0  // never prune first move?
-        {
-            if is_quiet{
-                let hist = ctx.history.quiet.get(pos, &mv) + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves);
-                if hist < -(ctx.params.hist_prune_margin * depth as i32) {
-                    continue;
-                }
-            }
-        }
-
-
-        // =====================================================================================================================//
-        // FUTILITY PRUNING PART 2                                                                                              //
-        // =====================================================================================================================//
-        if can_futility_prune && moves_searched >ctx.params.fp_min_moves_searched && is_quiet{
-            continue;
-        }
-
-
         // =====================================================================================================================//
         // HANGING PIECE PRUNING                                                                                                //
         // Prunes bad captures and quiet moves that hang pieces. It feels a little dangerous but it works so I leave it for now //
@@ -529,7 +525,6 @@ pub fn negamax(
         // SINGULAR EXTENSIONS (Thanks to Simbelmyne)
         // =========================================================
         let mut extension: i32 = 0;
-
 
         if let Some((ref se_mv, tt_score)) = se_info {
             if *se_mv == mv  {
@@ -572,12 +567,23 @@ pub fn negamax(
                     extension -= 1;
                 }
                 /*
-                        
+
                 else if cut_node {
                     extension -= 2;
                 }
                 */
             }
+        }
+
+        // TODO TEST IF PROMOTIONS ARE BEST ADDED TO QUIETS OR TACTICALS
+        // Punish bad quiets and tacticals
+        if is_quiet {
+            // penalize quiets that fail low
+            quiets_searched.push(mv);
+        }
+        // malus for captures that did not fail high
+        if !is_quiet {
+            tacticals_searched.push(mv);
         }
 
         let mut child_pos = pos.clone();
@@ -594,6 +600,8 @@ pub fn negamax(
 
         // Push move into stack for continuation history
         ctx.stack.moves[ply] = Some(mv);
+
+        let nodes_pm = ctx.stats.nodes; // nodes pre move
 
         // =====================================================================================================================//
         // START PVS SEARCH WITH FULL WINDOW FOR THE FIRST MOVE AND LMR FOR LATE MOVES                                          //
@@ -612,7 +620,6 @@ pub fn negamax(
                 // Base reductionQ
                 reduction = (ctx.params.lmr_red_constant+(depth as f32).ln() * (moves_searched as f32).ln()/ctx.params.lmr_red_scaling) as i32;
 
-                // TODO increase reduction if not improving/cut node/expected cut node
                 // TODO decrease if passed pawn push
 
                 if let Some(ttm) = tt_move {
@@ -639,7 +646,8 @@ pub fn negamax(
                     reduction -= 1;
                 }
 
-                let hist_red = (ctx.history.quiet.get(pos, &mv) + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves))/ (ctx.params.lmr_history_divisor);
+                let hist_red = (ctx.history.quiet.get(pos, &mv, ctx.stack.threats[ply])
+                    + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves)) / (ctx.params.lmr_history_divisor);
 
                 reduction -= hist_red;
 
@@ -663,6 +671,8 @@ pub fn negamax(
         ctx.decrease_history();
         unmake_move_nnue(pos, ctx.network, &mut ctx.nnue);
 
+        ctx.update_root_move_nodes(is_root, &mv, nodes_pm);
+
         moves_searched +=1;
 
         if score > best_score {
@@ -678,18 +688,22 @@ pub fn negamax(
         if score >= beta {
             let bonus = ctx.params.cont_hist_scaling * depth as i32 - ctx.params.cont_hist_base;
             let malus = ctx.params.cont_hist_malus_scaling * depth as i32 - ctx.params.cont_hist_malus_base;
+
+            let bonus_capture = (150 * depth as i32 - 100).min(2000);
+            let malus_capture = (300 * depth as i32 - 100).min(3000);
             node_type = Bound::Lower;
 
             if !is_capture{
 
                 ctx.store_killer(ply, mv);
 
-                ctx.history.quiet.update(pos,&mv,bonus,malus,&quiets_searched); // Update quiet history, bonus for move, malus for quiets searched
+                ctx.history.quiet.update(pos,&mv,bonus,malus,&quiets_searched, ctx.stack.threats[ply]); // Update quiet history, bonus for move, malus for quiets searched
 
                 ctx.history.continuation.update(ply, &mv, bonus, malus, &quiets_searched, &ctx.stack.moves); // Update continuation history, bonus for move, malus for quiets searched
 
+                ctx.history.noisy.update(pos,&mv,0,malus_capture,&tacticals_searched, ctx.stack.threats[ply]);
             }else {
-                ctx.history.noisy.update(pos,&mv,bonus,malus,&tacticals_searched);
+                ctx.history.noisy.update(pos,&mv,bonus_capture,malus_capture,&tacticals_searched,ctx.stack.threats[ply]);
             }
             break;
         }
@@ -759,7 +773,7 @@ pub fn quiescence(
     else if let Some(entry) = tt_entry.as_ref().filter(|e| e.eval != NO_EVAL) {
         entry.eval
     } else {
-        let eval = evaluate(pos, ctx.network, &mut ctx.nnue);
+        let eval = evaluate(pos, ctx.network, &mut ctx.nnue, ctx.material_scaling, ctx.hmc_scaling, ctx.params);
         tt_store(hash, ctx, 0, 0, eval, Bound::None, None ,ply);
         eval
     };
@@ -770,21 +784,25 @@ pub fn quiescence(
         raw_eval + ctx.corrhist.correct_evaluation(pos,&ctx.stack.moves,ply)
     };
 
-   if static_eval >= beta {
-        return static_eval;
+    let eval = if !in_check { correct_static_eval_with_tt(ply, tt_entry.as_ref(), static_eval)} else {static_eval};
+
+   if eval >= beta {
+        return eval;
     }
 
-    if static_eval > alpha {
-        alpha = static_eval;
+    if eval > alpha {
+        alpha = eval;
     }
 
     let mut node_type = Bound::Upper;
+    let mut best_move = None;
     //let mut moves_searched = 0;
 
     // Check evasions
     let mut moves = pos.capture_moves();
 
-    ctx.ordering.order_captures(pos, &mut moves);
+    let tt_move = tt_entry.as_ref().and_then(|e| validate_move(encode_move(e.best_move), &moves));
+    ctx.ordering.order_captures(pos, &mut moves, tt_move.as_ref());
 
     for mv in moves {
 
@@ -792,7 +810,7 @@ pub fn quiescence(
 
         let see = see(pos, mv) as i32;
 
-        if see <0{
+        if see <0 {
             continue;
         }
         
@@ -819,13 +837,15 @@ pub fn quiescence(
         unmake_move_nnue(pos, ctx.network, &mut ctx.nnue);
 
         if score >= beta {
-            //node_type = Bound::Lower;
-            // TODO try return score here
+            if !(*ctx.stop).load(Ordering::Relaxed) {
+                tt_store(hash, ctx, 0, score, raw_eval, Bound::Lower, Some(mv), ply);
+            }
             return beta;
         }
 
         if score > alpha {
             node_type = Bound::Exact;
+            best_move = Some(mv);
             alpha = score;
         }
     }
@@ -835,7 +855,7 @@ pub fn quiescence(
     }
     */
     if !(*ctx.stop).load(Ordering::Relaxed) {
-        tt_store(hash, ctx, 0, alpha, raw_eval,node_type,None,ply);
+        tt_store(hash, ctx, 0, alpha, raw_eval,node_type,best_move,ply);
     }
     alpha
 }
@@ -893,3 +913,32 @@ fn is_mate_score(score : i32) -> bool {
     score.abs() >= MATE_SCORE-MAX_PLY as i32
 }
 
+#[inline(always)]
+pub fn threats(pos: &Chess) -> Bitboard {
+    let board = pos.board();
+    let occupied = board.occupied();
+    let mut threats = Bitboard::EMPTY;
+    for sq in board.by_color(!pos.turn()) {
+        let piece = board.piece_at(sq).unwrap();
+        threats |= attacks::attacks(sq, piece, occupied);
+    }
+    threats
+}
+
+// Helper function to replace the static eval with the score from the tt if bounds allow it
+#[inline(always)]
+fn correct_static_eval_with_tt(ply : usize, tt_entry: Option<&TTEntry>, static_eval : i32) -> i32{
+    if let Some(e) = tt_entry {
+        let tt_score = score_from_tt(e.score, ply);
+        let usable = match e.bound {
+            Bound::Exact => true,
+            Bound::Lower => tt_score > static_eval,
+            Bound::Upper => tt_score < static_eval,
+            Bound::None  => false,
+        };
+        if usable && !is_mate_score(tt_score) {
+            return tt_score;
+        }
+    }
+    static_eval
+}

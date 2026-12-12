@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
-use shakmaty::{ Board, Chess, Color, Move, Position, Role, Square};
+use shakmaty::{Bitboard, Board, Chess, Color, Move, Position, Role, Square};
 use crate::engine::corrhist::{CorrHistTables};
 use crate::engine::finny::{FinnyTable};
 use crate::engine::history::HistoryTables;
@@ -9,7 +9,7 @@ use crate::engine::params::Params;
 use crate::engine::search::ordering::MoveOrdering;
 use crate::engine::search::search::SearchStats;
 use crate::engine::tt::TranspositionTable;
-use crate::engine::types::MAX_PLY;
+use crate::engine::types::{MAX_PLY, NO_EVAL};
 use crate::nnue::network::{calculate_index, get_bucket, role_index, update_into, Accumulator, Network};
 
 // Keep track of move, eval and nr of double ext per ply.
@@ -17,6 +17,7 @@ pub struct Stack {
     pub moves: [Option<Move>; MAX_PLY],
     pub evals: [i32; MAX_PLY],
     pub double_exts: [i32; MAX_PLY],
+    pub threats : [Bitboard; MAX_PLY]
 }
 // The searchcontext is passed on during the search and contains parameters, time management, history, tt tables etc
 pub struct SearchContext<'a> {
@@ -35,6 +36,7 @@ pub struct SearchContext<'a> {
 
     // TODO make fixed length array from it
     pub repetition_stack: Vec<u64>, // Stack of moves from previous moves played in the game, important for 3 fold repetition
+    pub last_nullmove_index: usize,
     pub tt: &'a TranspositionTable, // TT
 
     pub nnue: NNUEState, // State of NNUE i e accumulators
@@ -49,7 +51,12 @@ pub struct SearchContext<'a> {
     
     pub stack : Stack,
 
+    pub root_move_nodes : Box<[[u64; 64]; 64]>, // all from to moves get node count
+
     pub excluded_move: [Option<Move>; MAX_PLY], // excluded moves for Singular extensions
+    pub material_scaling: bool,
+    pub hmc_scaling: bool,
+    pub nmp_min_ply: usize
 }
 
 impl<'a> SearchContext<'a> {
@@ -70,7 +77,7 @@ impl<'a> SearchContext<'a> {
         }
 
         // Avoid underflow
-        let start = len.saturating_sub(pos.halfmoves() as usize + 1);
+        let start = len.saturating_sub(pos.halfmoves() as usize + 1).max(self.last_nullmove_index);
 
         // Scan backwards skipping last position
         for &hash in self.repetition_stack[start..len-1].iter().rev() {
@@ -131,13 +138,26 @@ impl<'a> SearchContext<'a> {
     // =====================================================================================================================//
 
     #[inline(always)]
-    pub fn is_improving(&self, ply: usize) -> bool {
-        if ply < 2 {
-            return false;
+    pub fn is_improving(&self, ply: usize, in_check: bool) -> bool {
+        if in_check {
+            false
+        } else if ply >= 2 && self.stack.evals[ply - 2] != NO_EVAL {
+            self.stack.evals[ply] > self.stack.evals[ply - 2]
+        } else if ply >= 4 && self.stack.evals[ply - 4] != NO_EVAL {
+            self.stack.evals[ply] > self.stack.evals[ply - 4]
+        } else {
+            true
         }
-
-        self.stack.evals[ply] > self.stack.evals[ply - 2]
     }
+    // Update root move nr of nodes spent
+    #[inline(always)]
+    pub fn update_root_move_nodes(&mut self,is_root : bool, mv : &Move, nodes_pm : u64){
+        if is_root {
+            self.root_move_nodes[mv.from().unwrap() as usize][mv.to() as usize] += self.stats.nodes - nodes_pm;
+        }
+    }
+
+
 }
 
 // =====================================================================================================================//

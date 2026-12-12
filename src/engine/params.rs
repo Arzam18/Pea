@@ -76,7 +76,17 @@ pub struct Params {
     pub corrhist_majors: i32,
     pub corrhist_npb: i32,
     pub corrhist_npw: i32,
-    pub corrhist_cont2: i32
+    pub corrhist_cont2: i32,
+    pub hmc_scaling: i32,
+    pub mat_scaling_scale: i32,
+    pub mat_scaling_base: i32,
+    pub tm_moves_to_go: i32,
+    pub tm_inc_frac: i32,
+    pub tm_hard_mult: i32,
+    pub tm_node_base: i32,
+    pub tm_node_mult: i32,
+    pub tm_score_drop_scale: i32,
+    pub tm_score_drop_thr: i32
 }
 
 impl Params {
@@ -156,6 +166,18 @@ impl Params {
             corrhist_npb: 32,
             corrhist_npw: 32,
             corrhist_cont2: 64,
+            
+            hmc_scaling: 300,
+            mat_scaling_scale: 32,
+            mat_scaling_base: 700,
+            
+            tm_moves_to_go: 30,
+            tm_inc_frac: 80,
+            tm_hard_mult: 500,
+            tm_node_base: 150,
+            tm_node_mult: 135,
+            tm_score_drop_scale: 200,
+            tm_score_drop_thr: 30,
         }
     }
 }

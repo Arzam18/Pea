@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use shakmaty::{Chess, fen::Fen, CastlingMode, Move, Position, Role};
+use shakmaty::{Chess, fen::Fen, CastlingMode, Move, Position, Role, Bitboard};
 use crate::engine::corrhist::{CorrHistTables};
 use crate::engine::history::HistoryTables;
 use crate::engine::params::Params;
@@ -151,6 +151,8 @@ pub fn build_search_context<'a>(
     node_count:   Arc<AtomicU64>,
     is_main:      bool,
     time_limit:   Option<Duration>,
+    material_scaling: bool,
+    hmc_scaling: bool,
 ) -> SearchContext<'a> {
     SearchContext {
         start_time:           Instant::now(),
@@ -163,6 +165,7 @@ pub fn build_search_context<'a>(
         ordering,
         stats:                SearchStats::default(),
         repetition_stack:     rep_stack,
+        last_nullmove_index:  0,
         tt,
         nnue:                 nnue_state,
         network,
@@ -170,10 +173,15 @@ pub fn build_search_context<'a>(
         history:              history_tables,
         corrhist :            corrhist_tables,
         stack:                Stack {
-            moves:       [None; MAX_PLY],
-            evals:       [0; MAX_PLY],
-            double_exts: [0; MAX_PLY],
+            moves:            [None; MAX_PLY],
+            evals:            [0; MAX_PLY],
+            double_exts:      [0; MAX_PLY],
+            threats:          [Bitboard::EMPTY; MAX_PLY],
         },
+        root_move_nodes:      Box::new([[0; 64]; 64]),
         excluded_move:        [None; MAX_PLY],
+        material_scaling,
+        hmc_scaling,
+        nmp_min_ply: 0,
     }
 }
