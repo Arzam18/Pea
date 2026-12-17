@@ -301,6 +301,7 @@ impl UciHandler {
             "lmr_min_searches"       => { if let Ok(x) = value.parse::<i32>() { params.lmr_min_searches = x; } }
             "lmr_min_depth"          => { if let Ok(x) = value.parse::<i32>() { params.lmr_min_depth = x; } }
             "lmr_history_divisor"    => { if let Ok(x) = value.parse::<i32>() { params.lmr_history_divisor = x; } }
+            "lmr_history_divisor_noisy"     => { if let Ok(x) = value.parse::<i32>() { params.lmr_history_divisor_noisy = x; } }
             "lmr_see_thr"            => { if let Ok(x) = value.parse::<i32>() { params.lmr_see_thr = x; } }
             "lmr_corr_scaling"       => { if let Ok(x) = value.parse::<i32>() { params.lmr_corr_scaling = x; } }
             "aspw_min_depth"         => { if let Ok(x) = value.parse::<i32>() { params.aspw_min_depth = x; } }
@@ -309,6 +310,7 @@ impl UciHandler {
             "fp_scaling"             => { if let Ok(x) = value.parse::<i32>() { params.fp_scaling = x; } }
             "fp_max_depth"           => { if let Ok(x) = value.parse::<i32>() { params.fp_max_depth = x; } }
             "fp_improving_margin"    => { if let Ok(x) = value.parse::<i32>() { params.fp_improving_margin = x; } }
+            "qs_futility_margin"     => { if let Ok(x) = value.parse::<i32>() { params.qs_futility_margin = x; } }
             "fp_min_moves_searched"  => { if let Ok(x) = value.parse::<i32>() { params.fp_min_moves_searched = x; } }
             "rfp_scaling"            => { if let Ok(x) = value.parse::<i32>() { params.rfp_scaling = x; } }
             "rfp_improving_scaling"  => { if let Ok(x) = value.parse::<i32>() { params.rfp_improving_scaling = x; } }
@@ -317,10 +319,15 @@ impl UciHandler {
             "lmp_lin_scaling"        => { if let Ok(x) = value.parse::<i32>() { params.lmp_lin_scaling = x; } }
             "lmp_quad_scaling"       => { if let Ok(x) = value.parse::<i32>() { params.lmp_quad_scaling = x; } }
             "lmp_max_depth"          => { if let Ok(x) = value.parse::<i32>() { params.lmp_max_depth = x; } }
+            "lmp_improving_perc"     => { if let Ok(x) = value.parse::<i32>() { params.lmp_improving_perc = x; } }
             "cont_hist_scaling"      => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_scaling = x; } }
             "cont_hist_base"         => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_base = x; } }
             "cont_hist_malus_scaling"=> { if let Ok(x) = value.parse::<i32>() { params.cont_hist_malus_scaling = x; } }
             "cont_hist_malus_base"   => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_malus_base = x; }}
+            "cont_hist_scaling_noisy"=> { if let Ok(x) = value.parse::<i32>() { params.cont_hist_scaling_noisy = x; } }
+            "cont_hist_base_noisy"   => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_base_noisy = x; } }
+            "cont_hist_malus_scaling_noisy" => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_malus_scaling_noisy = x; } }
+            "cont_hist_malus_base_noisy"    => { if let Ok(x) = value.parse::<i32>() { params.cont_hist_malus_base_noisy = x; } }
             "hpp_quiet_scaling"      => { if let Ok(x) = value.parse::<i32>() { params.hpp_quiet_scaling = x; } }
             "hpp_tactical_scaling"   => { if let Ok(x) = value.parse::<i32>() { params.hpp_tactical_scaling = x; } }
             "iir_min_depth"          => { if let Ok(x) = value.parse::<i32>() { params.iir_min_depth = x; } }
@@ -360,6 +367,8 @@ impl UciHandler {
             // floats
             "lmr_red_constant"       => { if let Ok(x) = value.parse::<i32>() { params.lmr_red_constant = x as f32 / 10000.0; } }
             "lmr_red_scaling"        => { if let Ok(x) = value.parse::<i32>() { params.lmr_red_scaling = x as f32 / 10000.0; } }
+            "lmr_red_constant_noisy"        => { if let Ok(x) = value.parse::<i32>() { params.lmr_red_constant_noisy = x as f32 / 10000.0; } }
+            "lmr_red_scaling_noisy"         => { if let Ok(x) = value.parse::<i32>() { params.lmr_red_scaling_noisy = x as f32 / 10000.0; } }
             "aspw_widening_factor"   => { if let Ok(x) = value.parse::<i32>() { params.aspw_widening_factor = x as f32 / 10000.0; } }
 
             _ => {}
@@ -396,6 +405,7 @@ fn _print_spsa_options(params: &Params) {
     println!("option name fp_scaling type spin default {} min 0 max 120", params.fp_scaling);
     println!("option name fp_max_depth type spin default {} min 0 max 15", params.fp_max_depth);
     println!("option name fp_improving_margin type spin default {} min 0 max 200", params.fp_improving_margin);
+    println!("option name qs_futility_margin type spin default {} min 200 max 500", params.qs_futility_margin);
     println!("option name fp_min_moves_searched type spin default {} min 1 max 10", params.fp_min_moves_searched);
     println!("option name rfp_scaling type spin default {} min 0 max 150", params.rfp_scaling);
     println!("option name rfp_improving_scaling type spin default {} min 0 max 200", params.rfp_improving_scaling);
@@ -404,6 +414,7 @@ fn _print_spsa_options(params: &Params) {
     println!("option name lmp_lin_scaling type spin default {} min 0 max 10", params.lmp_lin_scaling);
     println!("option name lmp_quad_scaling type spin default {} min 0 max 10", params.lmp_quad_scaling);
     println!("option name lmp_max_depth type spin default {} min 0 max 15", params.lmp_max_depth);
+    println!("option name lmp_improving_perc type spin default {} min 0 max 1000", params.lmp_improving_perc);
     println!("option name cont_hist_scaling type spin default {} min 200 max 1000", params.cont_hist_scaling);
     println!("option name cont_hist_base type spin default {} min 100 max 300", params.cont_hist_base);
     println!("option name cont_hist_malus_scaling type spin default {} min 200 max 1000", params.cont_hist_malus_scaling);
@@ -441,8 +452,15 @@ fn _print_spsa_options(params: &Params) {
     println!("option name tm_node_mult type spin default {} min 80 max 200", params.tm_node_mult);
     println!("option name tm_score_drop_scale type spin default {} min 100 max 300", params.tm_score_drop_scale);
     println!("option name tm_score_drop_thr type spin default {} min 10 max 80", params.tm_score_drop_thr);
+    println!("option name lmr_history_divisor_noisy type spin default {} min 2048 max 16384", params.lmr_history_divisor_noisy);
+    println!("option name cont_hist_scaling_noisy type spin default {} min 50 max 400", params.cont_hist_scaling_noisy);
+    println!("option name cont_hist_base_noisy type spin default {} min 0 max 300", params.cont_hist_base_noisy);
+    println!("option name cont_hist_malus_scaling_noisy type spin default {} min 100 max 600", params.cont_hist_malus_scaling_noisy);
+    println!("option name cont_hist_malus_base_noisy type spin default {} min 0 max 300", params.cont_hist_malus_base_noisy);
 
     // float
+    println!("option name lmr_red_constant_noisy type spin default {} min -10000 max 15000", (params.lmr_red_constant_noisy * 10000.0) as i32);
+    println!("option name lmr_red_scaling_noisy type spin default {} min 15000 max 50000", (params.lmr_red_scaling_noisy * 10000.0) as i32);
     println!("option name lmr_red_constant type spin default {} min 5000 max 25000", (params.lmr_red_constant * 10000.0) as i32);
     println!("option name lmr_red_scaling type spin default {} min 10000 max 50000", (params.lmr_red_scaling * 10000.0) as i32);
     println!("option name aspw_widening_factor type spin default {} min 12000 max 50000", (params.aspw_widening_factor * 10000.0) as i32);

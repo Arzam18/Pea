@@ -86,7 +86,17 @@ pub struct Params {
     pub tm_node_base: i32,
     pub tm_node_mult: i32,
     pub tm_score_drop_scale: i32,
-    pub tm_score_drop_thr: i32
+    pub tm_score_drop_thr: i32,
+
+    pub lmr_red_constant_noisy: f32,
+    pub lmr_red_scaling_noisy: f32,
+    pub lmr_history_divisor_noisy: i32,
+    pub cont_hist_scaling_noisy: i32,
+    pub cont_hist_malus_scaling_noisy: i32,
+    pub cont_hist_base_noisy: i32,
+    pub cont_hist_malus_base_noisy: i32,
+    pub lmp_improving_perc: i32,
+    pub qs_futility_margin: i32
 }
 
 impl Params {
@@ -111,7 +121,14 @@ impl Params {
             lmr_min_depth: 2,
             lmr_red_constant: 0.7504,
             lmr_red_scaling: 2.4690,
+            lmr_red_constant_noisy: 0.0,
+            lmr_red_scaling_noisy: 2.7,
             lmr_history_divisor: 8749,
+            lmr_history_divisor_noisy: 4400,
+            cont_hist_scaling_noisy: 150,
+            cont_hist_malus_scaling_noisy: 300,
+            cont_hist_malus_base_noisy: 100,
+            cont_hist_base_noisy: 100,
             lmr_see_thr: 3,
             lmr_corr_scaling: 31,
             // ASPIRATION WINDOW
@@ -133,6 +150,7 @@ impl Params {
             lmp_lin_scaling: 3,
             lmp_quad_scaling: 0,
             lmp_max_depth: 5,
+            lmp_improving_perc: 600,
             // N-PLY CONTINUATION HISTORY
             cont_hist_scaling: 377,
             cont_hist_base: 152,
@@ -178,6 +196,8 @@ impl Params {
             tm_node_mult: 135,
             tm_score_drop_scale: 200,
             tm_score_drop_thr: 30,
+
+            qs_futility_margin: 375,
         }
     }
 }

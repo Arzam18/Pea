@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use shakmaty::{attacks, Bitboard, Chess, EnPassantMode, Move, Position};
 use shakmaty::zobrist::{Zobrist64};
+use crate::engine::corrhist::CorrhistKeys;
 use crate::engine::eval::{evaluate};
 use crate::engine::search::context::{make_move_nnue, unmake_move_nnue, SearchContext};
 use crate::engine::search::ordering::{MovePicker};
@@ -199,10 +200,13 @@ pub fn negamax(
         eval
     };
 
+    let mut corr_keys = CorrhistKeys::default();
+
     let static_eval = if is_excluded || in_check {
         raw_eval
     } else {
-        corr = ctx.corrhist.correct_evaluation(pos, &ctx.stack.moves, ply);
+        corr_keys = CorrhistKeys::calculate_keys(&pos);
+        corr = ctx.corrhist.correct_evaluation(pos, &ctx.stack.moves, ply, &corr_keys);
         raw_eval + corr
     };
 
@@ -223,6 +227,20 @@ pub fn negamax(
 
     let mut can_futility_prune = false;
 
+    // =====================================================================================================================//
+    // HINDSIGHT REDUCTION/EXTENSION (idea from Viridithas)                                                                 //
+    // =====================================================================================================================//
+    if !is_root && !is_pv && !in_check && !is_excluded && ctx.stack.evals[ply - 1] != NO_EVAL {
+        let prior_red = ctx.stack.reduction[ply - 1];
+        let eval_sum = static_eval + ctx.stack.evals[ply - 1];
+
+        if prior_red >= 3 && eval_sum <= 0 {
+            depth += 1;
+        }
+        if depth >= 2 && prior_red >= 2 && eval_sum > 125 {
+            depth -= 1;
+        }
+    }
 
     // =====================================================================================================================//
     // REVERSE FUTILITY PRUNING                                                                                             //
@@ -251,7 +269,10 @@ pub fn negamax(
         static_eval + nmp_margin >= beta &&
         do_null && !is_root && cut_node &&
         ply >= ctx.nmp_min_ply &&
-        depth >=ctx.params.nmp_min_depth as usize {
+        depth >=ctx.params.nmp_min_depth as usize &&
+        eval >= static_eval &&
+        eval >= beta &&
+        !is_mate_score(beta) {
 
         // TODO add term (static_eval-beta)/divisor to reduction formula
 
@@ -293,7 +314,6 @@ pub fn negamax(
             if v_score >= beta {
                 return beta;
             }
-
         }
     }
 
@@ -493,7 +513,12 @@ pub fn negamax(
         // LATE MOVE PRUNING                                                                                                    //
         // =====================================================================================================================//
         // TODO add history to tune threshold
-        let lmp_moves= ctx.params.lmp_base +depth as i32 * ctx.params.lmp_lin_scaling + depth as i32 * depth as i32 * ctx.params.lmp_quad_scaling;
+        let mut lmp_moves= ctx.params.lmp_base
+            + depth as i32 * ctx.params.lmp_lin_scaling
+            + depth as i32 * depth as i32 * ctx.params.lmp_quad_scaling;
+        if !improving {
+            lmp_moves = lmp_moves * ctx.params.lmp_improving_perc / 1000;
+        }
         if depth <= ctx.params.lmp_max_depth as usize
             && !is_pv
             && !in_check
@@ -586,11 +611,13 @@ pub fn negamax(
             tacticals_searched.push(mv);
         }
 
+        let incremented_z = pos.update_zobrist_hash::<Zobrist64>(Zobrist64(hash), mv, EnPassantMode::Legal);
+
         let mut child_pos = pos.clone();
 
         child_pos.play_unchecked(mv);
 
-        let hash_child = child_pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
+        let hash_child = incremented_z.unwrap_or_else(|| child_pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal)).0;
 
         ctx.tt.prefetch(hash_child);
 
@@ -615,11 +642,17 @@ pub fn negamax(
             let mut reduction : i32;
             let mut red_clamped : usize = 0;
 
-            if moves_searched >=ctx.params.lmr_min_searches && depth >= ctx.params.lmr_min_depth as usize && !in_check && is_quiet{
+            if moves_searched >=ctx.params.lmr_min_searches && depth >= ctx.params.lmr_min_depth as usize && !in_check{
+
+                let (base, scaling) = if is_quiet {
+                    (ctx.params.lmr_red_constant, ctx.params.lmr_red_scaling)
+                } else {
+                    (ctx.params.lmr_red_constant_noisy, ctx.params.lmr_red_scaling_noisy)
+                };
 
                 // Base reductionQ
-                reduction = (ctx.params.lmr_red_constant+(depth as f32).ln() * (moves_searched as f32).ln()/ctx.params.lmr_red_scaling) as i32;
-
+                reduction = (base + (depth as f32).ln() * (moves_searched as f32).ln() / scaling) as i32;
+                
                 // TODO decrease if passed pawn push
 
                 if let Some(ttm) = tt_move {
@@ -646,8 +679,12 @@ pub fn negamax(
                     reduction -= 1;
                 }
 
-                let hist_red = (ctx.history.quiet.get(pos, &mv, ctx.stack.threats[ply])
-                    + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves)) / (ctx.params.lmr_history_divisor);
+                let hist_red = if is_quiet {
+                    (ctx.history.quiet.get(pos, &mv, ctx.stack.threats[ply])
+                        + ctx.history.continuation.get(&mv, ply, &ctx.stack.moves)) / ctx.params.lmr_history_divisor
+                } else {
+                    ctx.history.noisy.get(pos, &mv, ctx.stack.threats[ply]) / ctx.params.lmr_history_divisor_noisy
+                };
 
                 reduction -= hist_red;
 
@@ -655,7 +692,11 @@ pub fn negamax(
 
             }
 
+            ctx.stack.reduction[ply] = red_clamped as i32;
+
             score = -negamax(&child_pos, ctx, (extended_depth - 1 - red_clamped).max(0) , ply + 1, -alpha-1, -alpha, true, true, &mut local_pv);
+
+            ctx.stack.reduction[ply] = 0;
 
             if score > alpha && red_clamped >0 {
                 score = -negamax(&child_pos, ctx, (extended_depth - 1).max(0), ply + 1, -alpha - 1, -alpha, true, !cut_node, &mut local_pv);
@@ -689,8 +730,8 @@ pub fn negamax(
             let bonus = ctx.params.cont_hist_scaling * depth as i32 - ctx.params.cont_hist_base;
             let malus = ctx.params.cont_hist_malus_scaling * depth as i32 - ctx.params.cont_hist_malus_base;
 
-            let bonus_capture = (150 * depth as i32 - 100).min(2000);
-            let malus_capture = (300 * depth as i32 - 100).min(3000);
+            let bonus_capture = (ctx.params.cont_hist_scaling_noisy * depth as i32 - ctx.params.cont_hist_base_noisy).min(2000);
+            let malus_capture = (ctx.params.cont_hist_malus_scaling_noisy * depth as i32 - ctx.params.cont_hist_malus_base_noisy).min(3000);
             node_type = Bound::Lower;
 
             if !is_capture{
@@ -721,7 +762,7 @@ pub fn negamax(
     if !is_excluded && !in_check && !best_move.is_some_and(|mv| mv.is_capture() || mv.is_promotion())
         && !(node_type == Bound::Lower && best_score <= static_eval)
         && !(node_type == Bound::Upper && best_score >= static_eval) {
-        ctx.corrhist.update_correction_history(pos, depth as i32, best_score - static_eval, &ctx.stack.moves, ply);
+        ctx.corrhist.update_correction_history(pos, depth as i32, best_score - static_eval, &ctx.stack.moves, ply, &corr_keys);
     }
 
 
@@ -781,7 +822,7 @@ pub fn quiescence(
     let static_eval = if in_check{
         -MATE_SCORE + ply as i32
     } else{
-        raw_eval + ctx.corrhist.correct_evaluation(pos,&ctx.stack.moves,ply)
+        raw_eval + ctx.corrhist.correct_evaluation(pos,&ctx.stack.moves,ply, &CorrhistKeys::calculate_keys(pos))
     };
 
     let eval = if !in_check { correct_static_eval_with_tt(ply, tt_entry.as_ref(), static_eval)} else {static_eval};
@@ -796,7 +837,7 @@ pub fn quiescence(
 
     let mut node_type = Bound::Upper;
     let mut best_move = None;
-    //let mut moves_searched = 0;
+    let mut moves_searched = 0;
 
     // Check evasions
     let mut moves = pos.capture_moves();
@@ -804,21 +845,38 @@ pub fn quiescence(
     let tt_move = tt_entry.as_ref().and_then(|e| validate_move(encode_move(e.best_move), &moves));
     ctx.ordering.order_captures(pos, &mut moves, tt_move.as_ref());
 
-    for mv in moves {
+    let futility_margin = eval + ctx.params.qs_futility_margin;
+    let prev_move_to = if ply > 0 { ctx.stack.moves[ply-1].map(|m| m.to())} else { None };
 
-        //moves_searched+=1;
+    for mv in moves {
 
         let see = see(pos, mv) as i32;
 
-        if see <0 {
+        if see < 0 {
             continue;
         }
-        
+
+        moves_searched +=1;
+
+        let is_recapture = Some(mv.to()) == prev_move_to;
+
+        // If we think this capture can not raise alpha based on stand pat + margin, skip the move
+        // Only if not in check and opponents previous move was not a capture on same square, because then we are in capture sequence and scores are noisy
+        let can_futility_prune = !in_check && see <=0 && futility_margin < alpha && !is_mate_score(alpha) && !is_recapture;
+
+        let can_late_move_prune = !in_check && !is_mate_score(alpha) && !is_recapture && moves_searched > 2;
+
+        let incremented_z = pos.update_zobrist_hash::<Zobrist64>(Zobrist64(hash), mv, EnPassantMode::Legal);
+
         let mut child = pos.clone();
 
         child.play_unchecked(mv);
 
-        let child_hash = child.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
+        if (can_futility_prune || can_late_move_prune) && !child.is_check() {
+            continue
+        }
+
+        let child_hash = incremented_z.unwrap_or_else(|| child.zobrist_hash::<Zobrist64>(EnPassantMode::Legal)).0;
 
         ctx.tt.prefetch(child_hash);
 
